@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use windows::core::{w, GUID, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, RECT,
-    WPARAM,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT,
+    POINT, RECT, WPARAM,
 };
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -30,17 +30,22 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_INFORMATION, PROCESS_SET_QUOTA,
 };
 use windows::Win32::UI::Shell::{
-    SHEmptyRecycleBinW, SHQueryRecycleBinW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND,
-    SHQUERYRBINFO,
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    SHEmptyRecycleBinW, SHQueryRecycleBinW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI,
+    SHERB_NOSOUND, SHQUERYRBINFO,
 };
 use windows::Win32::UI::HiDpi::{
     GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetMessageW, RegisterClassW,
-    SetForegroundWindow, ShowWindow, SystemParametersInfoW, TranslateMessage,
-    DEVICE_NOTIFY_WINDOW_HANDLE, HMENU, MSG, PBT_POWERSETTINGCHANGE, SPI_GETWORKAREA, SW_RESTORE,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_EX_STYLE, WM_POWERBROADCAST, WNDCLASSW, WS_POPUP,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
+    FindWindowW, GetCursorPos, GetMessageW, GetSystemMetrics, LoadImageW, PostMessageW,
+    RegisterClassW, SetForegroundWindow, ShowWindow, SystemParametersInfoW, TrackPopupMenu,
+    TranslateMessage, DEVICE_NOTIFY_WINDOW_HANDLE, HMENU, HICON, IMAGE_ICON, LR_DEFAULTCOLOR,
+    LR_SHARED, MF_SEPARATOR, MF_STRING, MSG, PBT_POWERSETTINGCHANGE, SM_CXSMICON, SM_CYSMICON,
+    SPI_GETWORKAREA, SW_RESTORE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_LBUTTONDBLCLK,
+    WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WNDCLASSW, WS_POPUP,
 };
 
 const DESIGN_MWH: f32 = 54_700.0; // design capacity of this laptop's battery
@@ -160,6 +165,134 @@ fn fmt_ts_secs(ts: i64) -> String {
         Some(dt) => dt.format("%d-%m %H:%M:%S").to_string(),
         None => "-".to_string(),
     }
+}
+
+// ---------------------------------------------------------------- tray icon
+
+static TRAY_QUIT: AtomicBool = AtomicBool::new(false);
+static TRAY_RESTORE: AtomicBool = AtomicBool::new(false);
+const WM_TRAYICON: u32 = WM_APP + 1;
+
+unsafe fn show_lapcare_window() {
+    TRAY_RESTORE.store(true, Ordering::SeqCst);
+    if let Ok(hwnd) = FindWindowW(PCWSTR::null(), w!("LapCare")) {
+        if !hwnd.0.is_null() {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+unsafe fn tray_popup_menu(owner: HWND) {
+    let Ok(menu) = CreatePopupMenu() else {
+        return;
+    };
+    let _ = AppendMenuW(menu, MF_STRING, 1, w!("Open LapCare"));
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    let _ = AppendMenuW(menu, MF_STRING, 2, w!("Quit LapCare"));
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let _ = SetForegroundWindow(owner);
+    let cmd = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD, pt.x, pt.y, 0, owner, None);
+    let _ = DestroyMenu(menu);
+    let _ = PostMessageW(owner, WM_NULL, WPARAM(0), LPARAM(0));
+    match cmd.0 as u32 {
+        1 => show_lapcare_window(),
+        2 => {
+            TRAY_QUIT.store(true, Ordering::SeqCst);
+            if let Ok(hwnd) = FindWindowW(PCWSTR::null(), w!("LapCare")) {
+                if !hwnd.0.is_null() {
+                    let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+unsafe extern "system" fn tray_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_TRAYICON {
+        let ev = (lparam.0 as u32) & 0xffff;
+        if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
+            show_lapcare_window();
+        } else if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
+            tray_popup_menu(hwnd);
+        }
+        return LRESULT(0);
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+fn spawn_tray_icon() {
+    thread::spawn(|| unsafe {
+        let hmodule = match GetModuleHandleW(PCWSTR::null()) {
+            Ok(h) => h,
+            Err(_) => return,
+        };
+        let class_name = w!("LapCareTrayWnd");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(tray_wndproc),
+            hInstance: HINSTANCE(hmodule.0),
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+        let hwnd = match CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class_name,
+            w!("LapCareTray"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            HWND::default(),
+            HMENU::default(),
+            HINSTANCE(hmodule.0),
+            None,
+        ) {
+            Ok(h) => h,
+            Err(_) => return,
+        };
+        // Icon resource id 1 is embedded by build.rs from assets/lapcare.ico.
+        let icon = LoadImageW(
+            HINSTANCE(hmodule.0),
+            PCWSTR(1 as *const u16),
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_DEFAULTCOLOR | LR_SHARED,
+        )
+        .map(|h| HICON(h.0))
+        .unwrap_or_default();
+        let mut nid = NOTIFYICONDATAW::default();
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = 1;
+        nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+        nid.uCallbackMessage = WM_TRAYICON;
+        nid.hIcon = icon;
+        for (dst, src) in nid
+            .szTip
+            .iter_mut()
+            .zip("LapCare - battery logging on".encode_utf16())
+        {
+            *dst = src;
+        }
+        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+    });
 }
 
 // ---------------------------------------------------------------- screen on time
@@ -1050,6 +1183,7 @@ struct App {
     show_all_samples: bool,
     toast: Option<(String, Instant)>,
     start_minimized: bool,
+    hidden_to_tray: bool,
     pending_trim: Option<Instant>,
 }
 
@@ -1587,6 +1721,7 @@ impl App {
             show_all_samples: false,
             toast: None,
             start_minimized: std::env::args().any(|a| a == "--minimized"),
+            hidden_to_tray: false,
             pending_trim: None,
         };
         app.start_scan();
@@ -2460,7 +2595,7 @@ impl App {
             }
             ui.label(
                 egui::RichText::new(
-                    "LapCare starts automatically with Windows (minimized). Closing the window exits it.",
+                    "Starts automatically with Windows (minimized). Closing the window hides LapCare to the tray (logging continues); right-click the tray icon to Quit.",
                 )
                 .small()
                 .color(MUTED),
@@ -2652,8 +2787,24 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         }
 
+        if TRAY_RESTORE.swap(false, Ordering::SeqCst) {
+            self.hidden_to_tray = false;
+        }
+
+        // X (close) hides the window to the notification area (tray) so battery
+        // logging and screen-on tracking never stop. Quit from the tray menu.
+        if ctx.input(|i| i.viewport().close_requested()) && !TRAY_QUIT.load(Ordering::SeqCst) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.hidden_to_tray = true;
+            unsafe {
+                let _ = EmptyWorkingSet(GetCurrentProcess());
+            }
+            self.last_ws_trim = Instant::now();
+        }
+
         // Battery-friendly repaint cadence: full rate only while the window is
-        // actively viewed; slower when unfocused; near-idle when minimized.
+        // actively viewed; slower when unfocused; near-idle when minimized/hidden.
         let (minimized, focused) = ctx.input(|i| {
             let vp = i.viewport();
             (vp.minimized.unwrap_or(false), vp.focused.unwrap_or(true))
@@ -2665,7 +2816,7 @@ impl eframe::App for App {
                 .saturating_duration_since(Instant::now())
                 .max(Duration::from_millis(50));
             ctx.request_repaint_after(rem);
-        } else if minimized {
+        } else if minimized || self.hidden_to_tray {
             ctx.request_repaint_after(Duration::from_secs(60));
         } else if focused {
             ctx.request_repaint_after(Duration::from_millis(2000));
@@ -3080,10 +3231,14 @@ fn main() -> eframe::Result<()> {
         match CreateMutexW(None, false, w!("Local\\LapCare_SingleInstance")) {
             Ok(handle) => {
                 if GetLastError() == ERROR_ALREADY_EXISTS {
-                    if let Ok(hwnd) = FindWindowW(PCWSTR::null(), w!("LapCare")) {
-                        if !hwnd.0.is_null() {
-                            let _ = ShowWindow(hwnd, SW_RESTORE);
-                            let _ = SetForegroundWindow(hwnd);
+                    TRAY_RESTORE.store(true, Ordering::SeqCst);
+                    unsafe {
+                        if let Ok(hwnd) = FindWindowW(PCWSTR::null(), w!("LapCare")) {
+                            if !hwnd.0.is_null() {
+                                let _ = ShowWindow(hwnd, SW_SHOW);
+                                let _ = ShowWindow(hwnd, SW_RESTORE);
+                                let _ = SetForegroundWindow(hwnd);
+                            }
                         }
                     }
                     return Ok(());
@@ -3098,6 +3253,7 @@ fn main() -> eframe::Result<()> {
     unsafe {
         let _ = SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
     }
+    spawn_tray_icon();
     let options = eframe::NativeOptions {
         viewport,
         multisampling: 0,
