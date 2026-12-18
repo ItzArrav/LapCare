@@ -1689,7 +1689,6 @@ impl App {
         let battery = self.battery_live;
         let today = self.screen.today_secs.load(Ordering::Relaxed);
         let sess = self.screen.session_secs.load(Ordering::Relaxed);
-        let st = SCREEN_STATE.load(Ordering::Relaxed);
         let mem = self.mem;
         let (df, dt) = disk_c();
         let active = self.sessions_cache.last().filter(|s| s.active).cloned();
@@ -1728,19 +1727,7 @@ impl App {
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             column(ui, left_w, 0.0, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(card_title("Today so far"));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let (txt, col) = if st == 0 {
-                                ("●  screen off", AMBER)
-                            } else if st == 2 {
-                                ("●  dimmed", AMBER)
-                            } else {
-                                ("●  live", ACCENT)
-                            };
-                            ui.label(egui::RichText::new(txt).size(11.5).color(col));
-                        });
-                    });
+                    ui.label(card_title("Today so far"));
                     ui.add_space(12.0);
 
                     let tile_gap = 10.0;
