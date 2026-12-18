@@ -5,9 +5,9 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Receiver};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -15,7 +15,7 @@ use eframe::egui;
 use windows::core::{w, GUID, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT,
-    POINT, RECT, WPARAM,
+    POINT, RECT, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -26,8 +26,9 @@ use windows::Win32::System::Power::{
 use windows::Win32::System::ProcessStatus::{EmptyWorkingSet, EnumProcesses};
 use windows::Win32::System::SystemInformation::{GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{
-    CreateMutexW, GetCurrentProcess, OpenProcess, SetPriorityClass, BELOW_NORMAL_PRIORITY_CLASS,
-    PROCESS_QUERY_INFORMATION, PROCESS_SET_QUOTA,
+    CreateEventW, CreateMutexW, GetCurrentProcess, OpenEventW, OpenProcess, SetEvent,
+    SetPriorityClass, WaitForSingleObject, BELOW_NORMAL_PRIORITY_CLASS, EVENT_MODIFY_STATE,
+    INFINITE, PROCESS_QUERY_INFORMATION, PROCESS_SET_QUOTA,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
@@ -40,12 +41,13 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
     FindWindowW, GetCursorPos, GetMessageW, GetSystemMetrics, LoadImageW, PostMessageW,
-    RegisterClassW, SetForegroundWindow, ShowWindow, SystemParametersInfoW, TrackPopupMenu,
+    RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, ShowWindow, SystemParametersInfoW,
+    TrackPopupMenu,
     TranslateMessage, DEVICE_NOTIFY_WINDOW_HANDLE, HMENU, HICON, IMAGE_ICON, LR_DEFAULTCOLOR,
     LR_SHARED, MF_SEPARATOR, MF_STRING, MSG, PBT_POWERSETTINGCHANGE, SM_CXSMICON, SM_CYSMICON,
-    SPI_GETWORKAREA, SW_RESTORE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_LBUTTONDBLCLK,
-    WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WNDCLASSW, WS_POPUP,
+    SPI_GETWORKAREA, SW_HIDE, SW_RESTORE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_NULL,
+    WM_POWERBROADCAST, WM_RBUTTONUP, WNDCLASSW, WS_POPUP,
 };
 
 const DESIGN_MWH: f32 = 54_700.0; // design capacity of this laptop's battery
@@ -170,17 +172,52 @@ fn fmt_ts_secs(ts: i64) -> String {
 // ---------------------------------------------------------------- tray icon
 
 static TRAY_QUIT: AtomicBool = AtomicBool::new(false);
-static TRAY_RESTORE: AtomicBool = AtomicBool::new(false);
+static RESTORE_REQUESTED: AtomicBool = AtomicBool::new(false);
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+static APP_CTX: OnceLock<egui::Context> = OnceLock::new();
 const WM_TRAYICON: u32 = WM_APP + 1;
+const RESTORE_EVENT: PCWSTR = w!("Local\\LapCare_RestoreEvent");
 
-unsafe fn show_lapcare_window() {
-    TRAY_RESTORE.store(true, Ordering::SeqCst);
-    if let Ok(hwnd) = FindWindowW(PCWSTR::null(), w!("LapCare")) {
-        if !hwnd.0.is_null() {
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-            let _ = SetForegroundWindow(hwnd);
+/// Ask the GUI (same process) to show/unhide its window through egui, so
+/// winit's own visibility state stays in sync.
+fn request_restore() {
+    RESTORE_REQUESTED.store(true, Ordering::SeqCst);
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(PCWSTR::null(), w!("LapCare")) {
+            if !hwnd.0.is_null() {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+            }
         }
+    }
+    if let Some(ctx) = APP_CTX.get() {
+        ctx.request_repaint();
+    }
+}
+
+/// First instance: wait for a later launch to signal the named event.
+fn spawn_restore_watcher() {
+    unsafe {
+        let Ok(event) = CreateEventW(None, false, false, RESTORE_EVENT) else {
+            return;
+        };
+        let raw = event.0 as isize;
+        thread::spawn(move || loop {
+            let event = HANDLE(raw as *mut core::ffi::c_void);
+            if WaitForSingleObject(event, INFINITE) == WAIT_OBJECT_0 {
+                request_restore();
+            }
+        });
+    }
+}
+
+/// Second launch in another process: signal the running instance to show its
+/// window, then exit quietly without starting a duplicate logger.
+unsafe fn signal_existing_instance() {
+    if let Ok(event) = OpenEventW(EVENT_MODIFY_STATE, false, RESTORE_EVENT) {
+        let _ = SetEvent(event);
+        let _ = CloseHandle(event);
     }
 }
 
@@ -198,7 +235,7 @@ unsafe fn tray_popup_menu(owner: HWND) {
     let _ = DestroyMenu(menu);
     let _ = PostMessageW(owner, WM_NULL, WPARAM(0), LPARAM(0));
     match cmd.0 as u32 {
-        1 => show_lapcare_window(),
+        1 => request_restore(),
         2 => {
             TRAY_QUIT.store(true, Ordering::SeqCst);
             if let Ok(hwnd) = FindWindowW(PCWSTR::null(), w!("LapCare")) {
@@ -206,6 +243,17 @@ unsafe fn tray_popup_menu(owner: HWND) {
                     let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
                 }
             }
+            if let Some(ctx) = APP_CTX.get() {
+                ctx.request_repaint();
+            }
+            // Safety net: if the event loop is hidden and does not process the
+            // close promptly, still exit cleanly a moment later.
+            thread::spawn(|| {
+                thread::sleep(Duration::from_millis(900));
+                if TRAY_QUIT.load(Ordering::SeqCst) {
+                    std::process::exit(0);
+                }
+            });
         }
         _ => {}
     }
@@ -218,15 +266,107 @@ unsafe extern "system" fn tray_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_TRAYICON {
+        // The tray icon is a status indicator only: clicking it must never
+        // pop the app window onto the screen. Right-click opens the menu.
         let ev = (lparam.0 as u32) & 0xffff;
-        if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
-            show_lapcare_window();
-        } else if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
+        if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
             tray_popup_menu(hwnd);
         }
         return LRESULT(0);
     }
+    // Explorer restarted: add the icon again so it never goes missing.
+    let created = TASKBAR_CREATED.load(Ordering::Relaxed);
+    if created != 0 && msg == created {
+        tray_add_icon(hwnd);
+        return LRESULT(0);
+    }
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+/// Windows 11 remembers promoted tray icons under NotifyIconSettings. Make sure
+/// LapCare's own entry is promoted so the icon stays visible next to the clock
+/// (not hidden behind the overflow arrow) across restarts.
+fn ensure_tray_promoted() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let exe_l = exe.to_string_lossy().to_lowercase();
+    let out = match std::process::Command::new("reg")
+        .args([
+            "query",
+            r"HKCU\Control Panel\NotifyIconSettings",
+            "/s",
+            "/v",
+            "ExecutablePath",
+        ])
+        .creation_flags(NO_WINDOW)
+        .output()
+    {
+        Ok(o) => o,
+        Err(_) => return,
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut cur_key: Option<String> = None;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with("HKEY_") {
+            cur_key = Some(t.to_string());
+        } else if t.contains("ExecutablePath") && t.to_lowercase().contains(&exe_l) {
+            if let Some(key) = &cur_key {
+                let _ = std::process::Command::new("reg")
+                    .args([
+                        "add",
+                        key,
+                        "/v",
+                        "IsPromoted",
+                        "/t",
+                        "REG_DWORD",
+                        "/d",
+                        "1",
+                        "/f",
+                    ])
+                    .creation_flags(NO_WINDOW)
+                    .output();
+            }
+        }
+    }
+}
+
+unsafe fn tray_add_icon(hwnd: HWND) {
+    ensure_tray_promoted();
+    let hmodule = match GetModuleHandleW(PCWSTR::null()) {
+        Ok(h) => h,
+        Err(_) => return,
+    };
+    // Icon resource id 1 is embedded by build.rs from assets/lapcare.ico.
+    let icon = LoadImageW(
+        HINSTANCE(hmodule.0),
+        PCWSTR(1 as *const u16),
+        IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON),
+        GetSystemMetrics(SM_CYSMICON),
+        LR_DEFAULTCOLOR | LR_SHARED,
+    )
+    .map(|h| HICON(h.0))
+    .unwrap_or_default();
+    let mut nid = NOTIFYICONDATAW::default();
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAYICON;
+    nid.hIcon = icon;
+    for (dst, src) in nid
+        .szTip
+        .iter_mut()
+        .zip("LapCare - battery logging on".encode_utf16())
+    {
+        *dst = src;
+    }
+    let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+    // On a first run the settings entry only exists after NIM_ADD; promote it
+    // now so the next launch (and Explorer restart) keeps it in the main tray.
+    ensure_tray_promoted();
 }
 
 fn spawn_tray_icon() {
@@ -260,38 +400,16 @@ fn spawn_tray_icon() {
             Ok(h) => h,
             Err(_) => return,
         };
-        // Icon resource id 1 is embedded by build.rs from assets/lapcare.ico.
-        let icon = LoadImageW(
-            HINSTANCE(hmodule.0),
-            PCWSTR(1 as *const u16),
-            IMAGE_ICON,
-            GetSystemMetrics(SM_CXSMICON),
-            GetSystemMetrics(SM_CYSMICON),
-            LR_DEFAULTCOLOR | LR_SHARED,
-        )
-        .map(|h| HICON(h.0))
-        .unwrap_or_default();
-        let mut nid = NOTIFYICONDATAW::default();
-        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-        nid.hWnd = hwnd;
-        nid.uID = 1;
-        nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-        nid.uCallbackMessage = WM_TRAYICON;
-        nid.hIcon = icon;
-        for (dst, src) in nid
-            .szTip
-            .iter_mut()
-            .zip("LapCare - battery logging on".encode_utf16())
-        {
-            *dst = src;
-        }
-        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+        TASKBAR_CREATED.store(
+            RegisterWindowMessageW(w!("TaskbarCreated")),
+            Ordering::Relaxed,
+        );
+        tray_add_icon(hwnd);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
     });
 }
 
@@ -1042,6 +1160,7 @@ fn load_csv(path: &Path) -> Vec<BatterySample> {
 
 fn spawn_logger(
     log: Arc<Mutex<Vec<BatterySample>>>,
+    charging: Arc<Mutex<Vec<ChargingSession>>>,
     logging: Arc<AtomicBool>,
     version: Arc<AtomicU64>,
     path: PathBuf,
@@ -1056,6 +1175,9 @@ fn spawn_logger(
                         let n = v.len() - 40_000;
                         v.drain(0..n);
                     }
+                }
+                if let Ok(mut cs) = charging.lock() {
+                    push_charging_sample(&mut cs, s);
                 }
                 version.fetch_add(1, Ordering::Relaxed);
             }
@@ -1143,6 +1265,53 @@ fn compute_sessions(samples: &[BatterySample], events: &[(i64, u8)]) -> Vec<Disc
         .collect()
 }
 
+#[derive(Clone, Copy, Default)]
+struct ChargingSession {
+    start_ts: i64,
+    end_ts: i64,
+    start_pct: f32,
+    end_pct: f32,
+    active: bool,
+}
+
+impl ChargingSession {
+    fn duration(&self) -> u64 {
+        (self.end_ts - self.start_ts).max(0) as u64
+    }
+}
+
+/// Feed one battery sample into the charging history: opens a session when
+/// charging starts, extends it while charging, closes it when charging stops.
+fn push_charging_sample(out: &mut Vec<ChargingSession>, s: BatterySample) {
+    if s.charging {
+        match out.last_mut() {
+            Some(last) if last.active => {
+                last.end_ts = s.ts;
+                last.end_pct = s.percent;
+            }
+            _ => out.push(ChargingSession {
+                start_ts: s.ts,
+                end_ts: s.ts,
+                start_pct: s.percent,
+                end_pct: s.percent,
+                active: true,
+            }),
+        }
+    } else if let Some(last) = out.last_mut() {
+        if last.active {
+            last.active = false;
+        }
+    }
+}
+
+fn compute_charging_sessions(samples: &[BatterySample]) -> Vec<ChargingSession> {
+    let mut out = Vec::new();
+    for &s in samples {
+        push_charging_sample(&mut out, s);
+    }
+    out
+}
+
 // ---------------------------------------------------------------- app
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1160,6 +1329,7 @@ struct App {
     autostart: bool,
     battery_live: Option<BatterySample>,
     log: Arc<Mutex<Vec<BatterySample>>>,
+    charging: Arc<Mutex<Vec<ChargingSession>>>,
     logging: Arc<AtomicBool>,
     log_version: Arc<AtomicU64>,
     log_dir: PathBuf,
@@ -1638,13 +1808,23 @@ fn mini_stat(ui: &mut egui::Ui, label: &str, value: &str, color: egui::Color32) 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         apply_theme(&cc.egui_ctx);
+        let _ = APP_CTX.set(cc.egui_ctx.clone());
         let dir = base_dir();
         let _ = fs::create_dir_all(&dir);
         let log_path = dir.join("battery-log.csv");
-        let log: Arc<Mutex<Vec<BatterySample>>> = Arc::new(Mutex::new(load_csv(&log_path)));
+        let all_samples = load_csv(&log_path);
+        let charging_init = compute_charging_sessions(&all_samples);
+        let log: Arc<Mutex<Vec<BatterySample>>> = Arc::new(Mutex::new(all_samples));
+        let charging: Arc<Mutex<Vec<ChargingSession>>> = Arc::new(Mutex::new(charging_init));
         let logging = Arc::new(AtomicBool::new(true));
         let log_version = Arc::new(AtomicU64::new(1));
-        spawn_logger(log.clone(), logging.clone(), log_version.clone(), log_path.clone());
+        spawn_logger(
+            log.clone(),
+            charging.clone(),
+            logging.clone(),
+            log_version.clone(),
+            log_path.clone(),
+        );
 
         // Segoe UI (system font) with a real bold face for headings and numbers.
         // Fallback: the bundled Ubuntu-Light only.
@@ -1698,6 +1878,7 @@ impl App {
             autostart: autostart_enabled(),
             battery_live: None,
             log,
+            charging,
             logging,
             log_version,
             log_dir: dir,
@@ -2402,11 +2583,12 @@ impl App {
         page_header(
             ui,
             "Battery & log",
-            "Live battery, discharge sessions and full history",
+            "Live battery, charging and battery history",
             |_ui| {},
         );
 
         let sessions = self.sessions_cache.clone(); // small: one per discharge session
+        let charging_list = self.charging.lock().map(|g| g.clone()).unwrap_or_default();
         let active = sessions.last().filter(|s| s.active).cloned();
 
         // live card
@@ -2514,10 +2696,59 @@ impl App {
             }
         });
 
-        // history
+        // charging history
         ui.add_space(12.0);
         card(ui, |ui| {
-            ui.label(card_title("Session history"));
+            ui.label(card_title("Charging"));
+            ui.add_space(4.0);
+            if charging_list.is_empty() {
+                ui.label(
+                    egui::RichText::new(
+                        "No charging sessions recorded yet. Plug in the charger and the start, end and duration will be tracked automatically.",
+                    )
+                    .weak(),
+                );
+            } else {
+                let now_ts = chrono::Local::now().timestamp();
+                let mut shown = 0;
+                egui::ScrollArea::vertical()
+                    .max_height(200.0)
+                    .id_salt("charging_history")
+                    .show(ui, |ui| {
+                        egui::Grid::new("charging_sessions")
+                            .num_columns(4)
+                            .striped(true)
+                            .spacing([16.0, 6.0])
+                            .show(ui, |ui| {
+                                for h in ["Started", "Ended", "Duration", "Level"] {
+                                    ui.label(tiny_label(h));
+                                }
+                                ui.end_row();
+                                for c in charging_list.iter().rev() {
+                                    shown += 1;
+                                    if shown > 30 {
+                                        break;
+                                    }
+                                    ui.label(fmt_clock(c.start_ts));
+                                    if c.active {
+                                        ui.label(egui::RichText::new("charging now").color(ACCENT));
+                                        ui.label(fmt_dur((now_ts - c.start_ts).max(0) as u64));
+                                    } else {
+                                        ui.label(fmt_clock(c.end_ts));
+                                        ui.label(fmt_dur(c.duration()));
+                                    }
+                                    ui.label(format!("{:.0}% -> {:.0}%", c.start_pct, c.end_pct));
+                                    ui.end_row();
+                                }
+                            });
+                    });
+            }
+        });
+
+        // discharge (battery) history
+        ui.add_space(12.0);
+        card(ui, |ui| {
+            ui.label(card_title("Battery"));
             ui.add_space(4.0);
             let mut shown = 0;
             egui::ScrollArea::vertical()
@@ -2595,7 +2826,7 @@ impl App {
             }
             ui.label(
                 egui::RichText::new(
-                    "Starts automatically with Windows (minimized). Closing the window hides LapCare to the tray (logging continues); right-click the tray icon to Quit.",
+                    "Starts with Windows hidden in the tray (clicking the icon does not open the window). Closing the window hides it back to the tray; run lapcare.exe when you want the window, or right-click the tray icon to Quit.",
                 )
                 .small()
                 .color(MUTED),
@@ -2781,25 +3012,45 @@ impl eframe::App for App {
         // First frame of an autostart launch: stay minimized in the taskbar so
         // the login desktop is not interrupted and the UI is not rendered.
         if self.start_minimized {
+            // Autostart login: stay completely hidden in the notification area
+            // (no window, no taskbar button) and keep logging in the background.
             self.start_minimized = false;
-            self.pending_trim = Some(Instant::now() + Duration::from_millis(1500));
+            self.hidden_to_tray = true;
+            // Trim the working set in this same frame: hidden windows do not
+            // get timer repaints, so do not defer it.
+            self.last_ws_trim = Instant::now() - Duration::from_secs(120);
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            // The window creation/paint can re-fault driver pages just after
+            // the first trim; trim once more from a real timer thread.
+            thread::spawn(|| {
+                thread::sleep(Duration::from_millis(1800));
+                unsafe {
+                    let _ = EmptyWorkingSet(GetCurrentProcess());
+                }
+            });
         }
 
-        if TRAY_RESTORE.swap(false, Ordering::SeqCst) {
+        if RESTORE_REQUESTED.swap(false, Ordering::SeqCst) {
             self.hidden_to_tray = false;
+            ctx.request_repaint();
         }
 
         // X (close) hides the window to the notification area (tray) so battery
         // logging and screen-on tracking never stop. Quit from the tray menu.
         if ctx.input(|i| i.viewport().close_requested()) && !TRAY_QUIT.load(Ordering::SeqCst) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            self.hidden_to_tray = true;
+            // Hide the native window directly so it leaves the taskbar and
+            // stays out of sight while logging continues in the tray.
             unsafe {
+                if let Ok(hwnd) = FindWindowW(PCWSTR::null(), w!("LapCare")) {
+                    if !hwnd.0.is_null() {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
+                }
                 let _ = EmptyWorkingSet(GetCurrentProcess());
             }
+            self.hidden_to_tray = true;
             self.last_ws_trim = Instant::now();
         }
 
@@ -3231,18 +3482,10 @@ fn main() -> eframe::Result<()> {
         match CreateMutexW(None, false, w!("Local\\LapCare_SingleInstance")) {
             Ok(handle) => {
                 if GetLastError() == ERROR_ALREADY_EXISTS {
-                    TRAY_RESTORE.store(true, Ordering::SeqCst);
-                    unsafe {
-                        if let Ok(hwnd) = FindWindowW(PCWSTR::null(), w!("LapCare")) {
-                            if !hwnd.0.is_null() {
-                                let _ = ShowWindow(hwnd, SW_SHOW);
-                                let _ = ShowWindow(hwnd, SW_RESTORE);
-                                let _ = SetForegroundWindow(hwnd);
-                            }
-                        }
-                    }
+                    signal_existing_instance();
                     return Ok(());
                 }
+                spawn_restore_watcher();
                 Some(handle)
             }
             Err(_) => None,
@@ -3268,4 +3511,63 @@ fn main() -> eframe::Result<()> {
     );
     drop(single_instance);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(ts: i64, percent: f32, charging: bool) -> BatterySample {
+        BatterySample {
+            ts,
+            percent,
+            charging,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn charging_session_tracks_start_end_and_duration() {
+        let v = vec![
+            sample(0, 50.0, false),
+            sample(15, 50.0, true),
+            sample(30, 51.0, true),
+            sample(45, 52.0, true),
+            sample(60, 52.0, false),
+        ];
+        let cs = compute_charging_sessions(&v);
+        assert_eq!(cs.len(), 1);
+        assert_eq!(cs[0].start_ts, 15);
+        assert_eq!(cs[0].end_ts, 45);
+        assert_eq!(cs[0].duration(), 30);
+        assert!(!cs[0].active);
+        assert_eq!(cs[0].start_pct.round() as i32, 50);
+        assert_eq!(cs[0].end_pct.round() as i32, 52);
+    }
+
+    #[test]
+    fn ongoing_charging_session_stays_active() {
+        let cs = compute_charging_sessions(&[sample(0, 40.0, true), sample(15, 41.0, true)]);
+        assert_eq!(cs.len(), 1);
+        assert!(cs[0].active);
+        assert_eq!(cs[0].end_ts, 15);
+    }
+
+    #[test]
+    fn separate_sessions_when_unplugged_between_charges() {
+        let v = vec![
+            sample(0, 40.0, true),
+            sample(15, 45.0, true),
+            sample(30, 45.0, false),
+            sample(45, 44.0, false),
+            sample(60, 44.0, true),
+            sample(75, 46.0, true),
+        ];
+        let cs = compute_charging_sessions(&v);
+        assert_eq!(cs.len(), 2);
+        assert!(!cs[0].active);
+        assert_eq!(cs[0].duration(), 15);
+        assert!(cs[1].active);
+        assert_eq!(cs[1].start_ts, 60);
+    }
 }
