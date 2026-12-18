@@ -15,8 +15,8 @@ A tiny, battery-aware system cleaner and monitor for Windows laptops, built in R
 
 ## Always running, low overhead
 
-- **Starts with Windows minimized** via `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (`"lapcare.exe" --minimized`), so it is always logging without stealing focus or rendering the UI.
-- **Closing the window minimizes it** to the taskbar instead of exiting; logging and screen-on-time tracking continue. Use **Quit LapCare** in *Battery & Log → Logging* to exit fully.
+- **Starts with Windows minimized** via `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (`"lapcare.exe" --minimized`), so it is logging from login without stealing focus or rendering the UI.
+- **Closing the window exits LapCare** normally; it starts again automatically on the next login, or launch `lapcare.exe` anytime.
 - **Single instance**: launching `lapcare.exe` again restores the existing window instead of starting a duplicate logger.
 - **Runs politely**: below-normal process priority, repaints at 2 s while focused, 5 s unfocused, 60 s minimized.
 - **Measured footprint**: ~8–11 MB working set, ~96 MB private commit (mostly the AMD OpenGL driver), ~0.03% of one core while minimized and ~0.36% while the window is visible.

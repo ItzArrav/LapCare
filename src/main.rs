@@ -1050,7 +1050,6 @@ struct App {
     show_all_samples: bool,
     toast: Option<(String, Instant)>,
     start_minimized: bool,
-    quitting: bool,
     pending_trim: Option<Instant>,
 }
 
@@ -1588,7 +1587,6 @@ impl App {
             show_all_samples: false,
             toast: None,
             start_minimized: std::env::args().any(|a| a == "--minimized"),
-            quitting: false,
             pending_trim: None,
         };
         app.start_scan();
@@ -2462,15 +2460,11 @@ impl App {
             }
             ui.label(
                 egui::RichText::new(
-                    "Closing the window keeps LapCare running in the taskbar so logging never stops.",
+                    "LapCare starts automatically with Windows (minimized). Closing the window exits it.",
                 )
                 .small()
                 .color(MUTED),
             );
-            if pill_button(ui, "Quit LapCare").clicked() {
-                self.quitting = true;
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-            }
             ui.label(egui::RichText::new(self.log_path.display().to_string()).small().weak());
         });
 
@@ -2656,21 +2650,6 @@ impl eframe::App for App {
             self.pending_trim = Some(Instant::now() + Duration::from_millis(1500));
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-        }
-
-        // Closing the window keeps LapCare alive (logging, session tracking,
-        // screen-on time) by minimizing it to the taskbar. Quit from Battery & Log.
-        if ctx.input(|i| i.viewport().close_requested()) {
-            if self.quitting {
-                // allow the close
-            } else {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                unsafe {
-                    let _ = EmptyWorkingSet(GetCurrentProcess());
-                }
-                self.last_ws_trim = Instant::now();
-            }
         }
 
         // Battery-friendly repaint cadence: full rate only while the window is
