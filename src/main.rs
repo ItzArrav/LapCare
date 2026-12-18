@@ -12,9 +12,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use windows::core::{GUID, PCWSTR};
+use windows::core::{w, GUID, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, RECT,
+    WPARAM,
 };
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -25,7 +26,8 @@ use windows::Win32::System::Power::{
 use windows::Win32::System::ProcessStatus::{EmptyWorkingSet, EnumProcesses};
 use windows::Win32::System::SystemInformation::{GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_SET_QUOTA,
+    CreateMutexW, GetCurrentProcess, OpenProcess, SetPriorityClass, BELOW_NORMAL_PRIORITY_CLASS,
+    PROCESS_QUERY_INFORMATION, PROCESS_SET_QUOTA,
 };
 use windows::Win32::UI::Shell::{
     SHEmptyRecycleBinW, SHQueryRecycleBinW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND,
@@ -35,10 +37,10 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW,
-    SystemParametersInfoW, TranslateMessage, DEVICE_NOTIFY_WINDOW_HANDLE, HMENU, MSG,
-    PBT_POWERSETTINGCHANGE, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_EX_STYLE,
-    WM_POWERBROADCAST, WNDCLASSW, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetMessageW, RegisterClassW,
+    SetForegroundWindow, ShowWindow, SystemParametersInfoW, TranslateMessage,
+    DEVICE_NOTIFY_WINDOW_HANDLE, HMENU, MSG, PBT_POWERSETTINGCHANGE, SPI_GETWORKAREA, SW_RESTORE,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_EX_STYLE, WM_POWERBROADCAST, WNDCLASSW, WS_POPUP,
 };
 
 const DESIGN_MWH: f32 = 54_700.0; // design capacity of this laptop's battery
@@ -566,7 +568,9 @@ fn autostart_enabled() -> bool {
 fn set_autostart(on: bool) {
     if on {
         if let Ok(exe) = std::env::current_exe() {
-            let val = format!("\"{}\"", exe.display());
+            // Start minimized on login so LapCare is always logging without
+            // stealing focus or rendering the UI.
+            let val = format!("\"{}\" --minimized", exe.display());
             let _ = std::process::Command::new("reg")
                 .args([
                     "add",
@@ -1045,6 +1049,9 @@ struct App {
     last_clean: Option<CleanResult>,
     show_all_samples: bool,
     toast: Option<(String, Instant)>,
+    start_minimized: bool,
+    quitting: bool,
+    pending_trim: Option<Instant>,
 }
 
 // ------------------------------------------------------------ theme + widgets
@@ -1568,7 +1575,7 @@ impl App {
             screen_days_cache: Vec::new(),
             cache_ver: 0,
             last_days_load: Instant::now() - Duration::from_secs(60),
-            last_ws_trim: Instant::now(),
+            last_ws_trim: Instant::now() - Duration::from_secs(60),
             mem: read_mem(),
             trim_msg: None,
             cats: default_categories(),
@@ -1580,6 +1587,9 @@ impl App {
             last_clean: None,
             show_all_samples: false,
             toast: None,
+            start_minimized: std::env::args().any(|a| a == "--minimized"),
+            quitting: false,
+            pending_trim: None,
         };
         app.start_scan();
         app
@@ -2463,6 +2473,17 @@ impl App {
                 set_autostart(auto);
                 self.autostart = autostart_enabled();
             }
+            ui.label(
+                egui::RichText::new(
+                    "Closing the window keeps LapCare running in the taskbar so logging never stops.",
+                )
+                .small()
+                .color(MUTED),
+            );
+            if pill_button(ui, "Quit LapCare").clicked() {
+                self.quitting = true;
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
             ui.label(egui::RichText::new(self.log_path.display().to_string()).small().weak());
         });
 
@@ -2641,7 +2662,51 @@ fn draw_battery_chart(ui: &mut egui::Ui, samples: &[BatterySample], start_ts: i6
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        ctx.request_repaint_after(Duration::from_millis(1000));
+        // First frame of an autostart launch: stay minimized in the taskbar so
+        // the login desktop is not interrupted and the UI is not rendered.
+        if self.start_minimized {
+            self.start_minimized = false;
+            self.pending_trim = Some(Instant::now() + Duration::from_millis(1500));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        }
+
+        // Closing the window keeps LapCare alive (logging, session tracking,
+        // screen-on time) by minimizing it to the taskbar. Quit from Battery & Log.
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if self.quitting {
+                // allow the close
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                unsafe {
+                    let _ = EmptyWorkingSet(GetCurrentProcess());
+                }
+                self.last_ws_trim = Instant::now();
+            }
+        }
+
+        // Battery-friendly repaint cadence: full rate only while the window is
+        // actively viewed; slower when unfocused; near-idle when minimized.
+        let (minimized, focused) = ctx.input(|i| {
+            let vp = i.viewport();
+            (vp.minimized.unwrap_or(false), vp.focused.unwrap_or(true))
+        });
+        if let Some(t) = self.pending_trim {
+            // The first frame after a minimized launch can re-fault the GL
+            // driver pages as the window is created; trim again shortly after.
+            let rem = t
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(50));
+            ctx.request_repaint_after(rem);
+        } else if minimized {
+            ctx.request_repaint_after(Duration::from_secs(60));
+        } else if focused {
+            ctx.request_repaint_after(Duration::from_millis(2000));
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(5000));
+        }
+
         self.battery_live = read_battery();
         self.mem = read_mem();
 
@@ -2660,8 +2725,16 @@ impl eframe::App for App {
             self.last_days_load = Instant::now();
         }
 
-        // Keep our resident footprint tiny: release unused pages every 20 s.
-        if self.last_ws_trim.elapsed().as_secs() >= 20 {
+        // Keep our resident footprint tiny: release unused pages every 20 s
+        // (and right after the minimized startup settles).
+        let mut force_trim = false;
+        if let Some(t) = self.pending_trim {
+            if Instant::now() >= t {
+                self.pending_trim = None;
+                force_trim = true;
+            }
+        }
+        if force_trim || self.last_ws_trim.elapsed().as_secs() >= 20 {
             unsafe {
                 let _ = EmptyWorkingSet(GetCurrentProcess());
             }
@@ -3022,10 +3095,12 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
     let (size, pos) = initial_window_geometry();
+    let start_minimized = std::env::args().any(|a| a == "--minimized");
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size(size)
         .with_position(pos)
-        .with_min_inner_size([600.0, 420.0]);
+        .with_min_inner_size([600.0, 420.0])
+        .with_visible(!start_minimized);
     if let Some((rgba, w, h)) = logo_rgba() {
         viewport = viewport.with_icon(std::sync::Arc::new(egui::IconData {
             rgba,
@@ -3033,13 +3108,42 @@ fn main() -> eframe::Result<()> {
             height: h,
         }));
     }
+    // Only one instance logs at a time: a second launch restores the existing
+    // window instead of starting a duplicate logger.
+    let single_instance = unsafe {
+        match CreateMutexW(None, false, w!("Local\\LapCare_SingleInstance")) {
+            Ok(handle) => {
+                if GetLastError() == ERROR_ALREADY_EXISTS {
+                    if let Ok(hwnd) = FindWindowW(PCWSTR::null(), w!("LapCare")) {
+                        if !hwnd.0.is_null() {
+                            let _ = ShowWindow(hwnd, SW_RESTORE);
+                            let _ = SetForegroundWindow(hwnd);
+                        }
+                    }
+                    return Ok(());
+                }
+                Some(handle)
+            }
+            Err(_) => None,
+        }
+    };
+    // Run politely: below-normal priority keeps logging off the foreground's
+    // CPU budget so LapCare never competes with the app the user is working in.
+    unsafe {
+        let _ = SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+    }
     let options = eframe::NativeOptions {
         viewport,
+        multisampling: 0,
+        depth_buffer: 0,
+        stencil_buffer: 0,
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         "LapCare",
         options,
         Box::new(|cc| Ok(Box::new(App::new(cc)))),
-    )
+    );
+    drop(single_instance);
+    result
 }
