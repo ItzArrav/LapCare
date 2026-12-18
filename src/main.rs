@@ -283,57 +283,7 @@ unsafe extern "system" fn tray_wndproc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-/// Windows 11 remembers promoted tray icons under NotifyIconSettings. Make sure
-/// LapCare's own entry is promoted so the icon stays visible next to the clock
-/// (not hidden behind the overflow arrow) across restarts.
-fn ensure_tray_promoted() {
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let exe_l = exe.to_string_lossy().to_lowercase();
-    let out = match std::process::Command::new("reg")
-        .args([
-            "query",
-            r"HKCU\Control Panel\NotifyIconSettings",
-            "/s",
-            "/v",
-            "ExecutablePath",
-        ])
-        .creation_flags(NO_WINDOW)
-        .output()
-    {
-        Ok(o) => o,
-        Err(_) => return,
-    };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut cur_key: Option<String> = None;
-    for line in text.lines() {
-        let t = line.trim();
-        if t.starts_with("HKEY_") {
-            cur_key = Some(t.to_string());
-        } else if t.contains("ExecutablePath") && t.to_lowercase().contains(&exe_l) {
-            if let Some(key) = &cur_key {
-                let _ = std::process::Command::new("reg")
-                    .args([
-                        "add",
-                        key,
-                        "/v",
-                        "IsPromoted",
-                        "/t",
-                        "REG_DWORD",
-                        "/d",
-                        "1",
-                        "/f",
-                    ])
-                    .creation_flags(NO_WINDOW)
-                    .output();
-            }
-        }
-    }
-}
-
 unsafe fn tray_add_icon(hwnd: HWND) {
-    ensure_tray_promoted();
     let hmodule = match GetModuleHandleW(PCWSTR::null()) {
         Ok(h) => h,
         Err(_) => return,
@@ -364,9 +314,6 @@ unsafe fn tray_add_icon(hwnd: HWND) {
         *dst = src;
     }
     let _ = Shell_NotifyIconW(NIM_ADD, &nid);
-    // On a first run the settings entry only exists after NIM_ADD; promote it
-    // now so the next launch (and Explorer restart) keeps it in the main tray.
-    ensure_tray_promoted();
 }
 
 fn spawn_tray_icon() {
