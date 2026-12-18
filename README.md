@@ -1,0 +1,57 @@
+# LapCare
+
+A tiny, battery-aware system cleaner and monitor for Windows laptops, built in Rust with `eframe`/`egui` and native Windows APIs.
+
+![LapCare dashboard](assets/screenshot.png)
+
+## Features
+
+- **Battery logging** — records battery percentage, AC state, charge/discharge rate (mW) and remaining capacity to `battery-log.csv` every 15 seconds, all day.
+- **Discharge sessions** — automatically detects each unplugged discharge run, computes average draw, projected full runtime, remaining time at the current rate, screen-on time, and plots a charge chart.
+- **Screen on time** — uses real Windows power notifications (`GUID_CONSOLE_DISPLAY_STATE`), not heuristics. Logs current session, today's total, daily history (`screen-time.csv`) and transitions (`screen-events.csv`).
+- **Disk Cleaner** — scans safe system locations (User Temp, Windows Temp, Crash Dumps, Thumbnail Cache, DirectX Shader Cache, Windows Update Cache, Recycle Bin) with checkboxes, a confirmation dialog before deleting, and a summary of freed space. Desktop, Downloads, Documents, Pictures, Videos and Music are **never touched**.
+- **RAM trim** — trims process working sets with `EmptyWorkingSet` and reports available RAM before/after.
+- **Lightweight** — compact `Copy` battery samples, cached session/screen-time snapshots, virtualized log list, minimal fonts and periodic working-set trim; ~10 MB working set when idle (private memory dominated by the AMD OpenGL driver).
+
+## Data location
+
+All logs are stored in `%LOCALAPPDATA%\LapCare`:
+
+| File | Contents |
+| --- | --- |
+| `battery-log.csv` | Full battery sample history (15 s interval) |
+| `screen-time.csv` | Daily screen-on seconds |
+| `screen-events.csv` | Screen state transitions (0 = off, 1 = on, 2 = dim) |
+
+## Build
+
+Requires the Rust stable GNU toolchain for Windows plus MinGW `windres`/`ld`/`as` on `PATH`.
+
+```bat
+build.cmd
+```
+
+or
+
+```sh
+cargo build --release
+```
+
+The release binary is `target\release\lapcare.exe`.
+
+Self-test (no GUI, prints diagnostics to `%LOCALAPPDATA%\LapCare\selftest.txt`):
+
+```sh
+lapcare.exe --selftest
+```
+
+## Project layout
+
+- `src/main.rs` — the whole application: UI, battery/screen tracking, cleaner, RAM trim.
+- `assets/` — app logo (`lapcare.png`, `lapcare.ico`, `lapcare.rc`) and source artwork.
+- `build.rs` — embeds the icon into the `.exe` with `windres`.
+
+## Notes
+
+- Window size and position adapt to the monitor's usable work area (DPI aware).
+- Logging starts automatically when the exe runs; autostart can be toggled from the Battery & Log tab.
