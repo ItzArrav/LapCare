@@ -41,13 +41,14 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
     FindWindowW, GetCursorPos, GetMessageW, GetSystemMetrics, LoadImageW, PostMessageW,
-    RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, ShowWindow, SystemParametersInfoW,
-    TrackPopupMenu,
-    TranslateMessage, DEVICE_NOTIFY_WINDOW_HANDLE, HMENU, HICON, IMAGE_ICON, LR_DEFAULTCOLOR,
+    RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, TrackPopupMenu,
+    TranslateMessage, DEVICE_NOTIFY_WINDOW_HANDLE, HMENU, HWND_TOP, HICON, IMAGE_ICON, LR_DEFAULTCOLOR,
     LR_SHARED, MF_SEPARATOR, MF_STRING, MSG, PBT_POWERSETTINGCHANGE, SM_CXSMICON, SM_CYSMICON,
-    SPI_GETWORKAREA, SW_HIDE, SW_RESTORE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_NULL,
-    WM_POWERBROADCAST, WM_RBUTTONUP, WNDCLASSW, WS_POPUP,
+    SPI_GETWORKAREA, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP,
+    WNDCLASSW, WS_POPUP,
 };
 
 const DESIGN_MWH: f32 = 54_700.0; // design capacity of this laptop's battery
@@ -185,8 +186,23 @@ fn request_restore() {
     unsafe {
         if let Ok(hwnd) = FindWindowW(PCWSTR::null(), w!("LapCare")) {
             if !hwnd.0.is_null() {
+                // Put the tool window back at its on-screen position (it may
+                // have been parked off-screen while hidden in the tray).
+                let (_, pos) = initial_window_geometry();
+                let scale = GetDpiForSystem().max(96) as f32 / 96.0;
+                let x = (pos[0] * scale).round() as i32;
+                let y = (pos[1] * scale).round() as i32;
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOP,
+                    x,
+                    y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                );
                 let _ = SetForegroundWindow(hwnd);
             }
         }
@@ -2987,12 +3003,22 @@ impl eframe::App for App {
         // logging and screen-on tracking never stop. Quit from the tray menu.
         if ctx.input(|i| i.viewport().close_requested()) && !TRAY_QUIT.load(Ordering::SeqCst) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            // Hide the native window directly so it leaves the taskbar and
-            // stays out of sight while logging continues in the tray.
+            // Park the window far off-screen instead of hiding/minimizing it:
+            // eframe spins a 100% CPU repaint loop for hidden/minimized windows
+            // after they have been shown, while an on-screen-state window just
+            // idles. It is a tool window (no taskbar button) and invisible now.
             unsafe {
                 if let Ok(hwnd) = FindWindowW(PCWSTR::null(), w!("LapCare")) {
                     if !hwnd.0.is_null() {
-                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        let _ = SetWindowPos(
+                            hwnd,
+                            HWND_TOP,
+                            -32000,
+                            -32000,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
                     }
                 }
                 let _ = EmptyWorkingSet(GetCurrentProcess());
@@ -3001,25 +3027,28 @@ impl eframe::App for App {
             self.last_ws_trim = Instant::now();
         }
 
-        // Battery-friendly repaint cadence: full rate only while the window is
-        // actively viewed; slower when unfocused; near-idle when minimized/hidden.
+        // While hidden in the tray, do not build UI or schedule repaints: any
+        // frame painted for an invisible window makes eframe loop at 100% CPU.
+        // Background threads keep logging; request_restore() wakes this loop.
+        if self.hidden_to_tray && !TRAY_QUIT.load(Ordering::SeqCst) {
+            return;
+        }
+
+        // Battery-friendly repaint cadence. Never request a repaint while the
+        // window is hidden or minimized: eframe keeps re-requesting frames for
+        // an invisible window in a tight loop (100% of one core). Logging and
+        // screen tracking run on their own threads, and a later launch / tray
+        // Open wakes this loop via request_restore().
         let (minimized, focused) = ctx.input(|i| {
             let vp = i.viewport();
             (vp.minimized.unwrap_or(false), vp.focused.unwrap_or(true))
         });
-        if let Some(t) = self.pending_trim {
-            // The first frame after a minimized launch can re-fault the GL
-            // driver pages as the window is created; trim again shortly after.
-            let rem = t
-                .saturating_duration_since(Instant::now())
-                .max(Duration::from_millis(50));
-            ctx.request_repaint_after(rem);
-        } else if minimized || self.hidden_to_tray {
-            ctx.request_repaint_after(Duration::from_secs(60));
-        } else if focused {
-            ctx.request_repaint_after(Duration::from_millis(2000));
-        } else {
-            ctx.request_repaint_after(Duration::from_millis(5000));
+        if !minimized && !self.hidden_to_tray {
+            if focused {
+                ctx.request_repaint_after(Duration::from_millis(2000));
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(5000));
+            }
         }
 
         self.battery_live = read_battery();
@@ -3415,6 +3444,7 @@ fn main() -> eframe::Result<()> {
         .with_inner_size(size)
         .with_position(pos)
         .with_min_inner_size([600.0, 420.0])
+        .with_taskbar(false)
         .with_visible(!start_minimized);
     if let Some((rgba, w, h)) = logo_rgba() {
         viewport = viewport.with_icon(std::sync::Arc::new(egui::IconData {
