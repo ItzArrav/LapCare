@@ -568,6 +568,12 @@ fn screen_add_today(path: &Path, day: &str, secs: u64) {
     save_screen_days(path, &days);
 }
 
+/// A new screen-on session starts when the display turns back on, or when the
+/// tracker wakes from suspend (a long gap between 1-second ticks).
+fn should_reset_session(prev: u8, cur: u8, gap: Duration) -> bool {
+    gap > Duration::from_secs(10) || (prev == 0 && cur != 0)
+}
+
 fn spawn_screen_tracker(tracker: Arc<ScreenTracker>, path: PathBuf, events: Arc<ScreenEvents>) {
     thread::spawn(move || {
         let mut day = chrono::Local::now().format("%Y-%m-%d").to_string();
@@ -582,14 +588,26 @@ fn spawn_screen_tracker(tracker: Arc<ScreenTracker>, path: PathBuf, events: Arc<
             SCREEN_STATE.load(Ordering::Relaxed),
         );
         let mut tick: u64 = 0;
+        let mut prev_st = SCREEN_STATE.load(Ordering::Relaxed);
+        let mut last_tick = Instant::now();
         loop {
             thread::sleep(Duration::from_secs(1));
+            let now_inst = Instant::now();
+            let gap = now_inst.duration_since(last_tick);
+            last_tick = now_inst;
             let st = SCREEN_STATE.load(Ordering::Relaxed);
             events.record(chrono::Local::now().timestamp(), st);
+            // Session = current continuous screen-on period. It resets on the
+            // off->on edge and after suspend; while the screen is off it stays
+            // frozen showing the last completed session.
+            if should_reset_session(prev_st, st, gap) {
+                tracker.session_secs.store(0, Ordering::Relaxed);
+            }
             if st != 0 {
                 tracker.session_secs.fetch_add(1, Ordering::Relaxed);
                 tracker.today_secs.fetch_add(1, Ordering::Relaxed);
             }
+            prev_st = st;
             let now_day = chrono::Local::now().format("%Y-%m-%d").to_string();
             if now_day != day {
                 day = now_day;
@@ -3546,5 +3564,17 @@ mod tests {
         assert_eq!(cs[0].duration(), 15);
         assert!(cs[1].active);
         assert_eq!(cs[1].start_ts, 60);
+    }
+
+    #[test]
+    fn session_resets_on_screen_on_edge_and_after_suspend() {
+        let s1 = Duration::from_secs(1);
+        assert!(!should_reset_session(1, 1, s1)); // still on
+        assert!(!should_reset_session(1, 0, s1)); // turned off: keep last session frozen
+        assert!(!should_reset_session(0, 0, s1)); // still off
+        assert!(should_reset_session(0, 1, s1)); // turned back on: new session
+        assert!(should_reset_session(0, 2, s1)); // dimmed counts as on
+        assert!(should_reset_session(1, 1, Duration::from_secs(3600))); // was suspended
+        assert!(should_reset_session(2, 1, Duration::from_secs(60))); // was suspended
     }
 }
