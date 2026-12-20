@@ -1163,7 +1163,7 @@ fn spawn_logger(
                 version.fetch_add(1, Ordering::Relaxed);
             }
         }
-        thread::sleep(Duration::from_secs(15));
+        thread::sleep(Duration::from_secs(300)); // 5 minutes between samples
     });
 }
 
@@ -2790,7 +2790,7 @@ impl App {
             ui.label(card_title("Logging"));
             ui.horizontal(|ui| {
                 let mut on = self.logging.load(Ordering::Relaxed);
-                if ui.checkbox(&mut on, "Log battery every 15 s").changed() {
+                if ui.checkbox(&mut on, "Log battery every 5 min").changed() {
                     self.logging.store(on, Ordering::Relaxed);
                 }
                 if ui.button("Open data folder").clicked() {
@@ -3072,7 +3072,7 @@ impl eframe::App for App {
         self.battery_live = read_battery();
         self.mem = read_mem();
 
-        // Recompute sessions / daily screen time only when new samples arrive (every 15 s),
+        // Recompute sessions / daily screen time only when new samples arrive (every 5 min),
         // never per frame.
         let ver = self.log_version.load(Ordering::Relaxed);
         if ver != self.cache_ver || self.last_days_load.elapsed().as_secs() >= 30 {
