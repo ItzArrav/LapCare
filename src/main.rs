@@ -44,7 +44,8 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-    FindWindowW, GetCursorPos, GetMessageW, GetSystemMetrics, LoadImageW, PostMessageW,
+    FindWindowW, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
+    GetWindowThreadProcessId, LoadImageW, PostMessageW,
     RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
     SystemParametersInfoW, TrackPopupMenu,
     TranslateMessage, DEVICE_NOTIFY_WINDOW_HANDLE, HMENU, HWND_TOP, HICON, IMAGE_ICON, LR_DEFAULTCOLOR,
@@ -1355,6 +1356,92 @@ fn load_csv(path: &Path) -> Vec<BatterySample> {
     out
 }
 
+/// Foreground window's process image name (exe file name only, no titles).
+fn foreground_app_name() -> String {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return String::new();
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return String::new();
+        }
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return String::new();
+        };
+        if h.is_invalid() {
+            return String::new();
+        }
+        let mut buf = [0u16; 260];
+        let mut sz: u32 = 260;
+        let name = if QueryFullProcessImageNameW(
+            h,
+            PROCESS_NAME_FORMAT(0),
+            PWSTR(buf.as_mut_ptr()),
+            &mut sz,
+        )
+        .is_ok()
+        {
+            let s = String::from_utf16_lossy(&buf[..(sz as usize).min(260)]);
+            s.rsplit('\\')
+                .next()
+                .unwrap_or(&s)
+                .trim_end_matches(".exe")
+                .to_string()
+        } else {
+            String::new()
+        };
+        let _ = CloseHandle(h);
+        name
+    }
+}
+
+type UsageMap = std::collections::HashMap<(String, String), u64>;
+
+fn load_usage(path: &Path) -> UsageMap {
+    let mut m = UsageMap::new();
+    if let Ok(text) = fs::read_to_string(path) {
+        for line in text.lines().skip(1) {
+            let mut it = line.splitn(3, ',');
+            if let (Some(d), Some(a), Some(s)) = (it.next(), it.next(), it.next()) {
+                if let Ok(secs) = s.trim().parse::<u64>() {
+                    m.insert((d.trim().to_string(), a.trim().to_string()), secs);
+                }
+            }
+        }
+    }
+    m
+}
+
+fn save_usage(path: &Path, m: &UsageMap) {
+    let mut rows: Vec<(&String, &String, &u64)> =
+        m.iter().map(|(k, v)| (&k.0, &k.1, v)).collect();
+    rows.sort();
+    let mut s = String::from("date,app,seconds\n");
+    for (d, a, v) in rows {
+        s.push_str(&format!("{},{},{}\n", d, a, v));
+    }
+    let _ = fs::write(path, s);
+}
+
+/// Foreground-app seconds aggregated over the last `days` days, most-used first.
+fn aggregate_usage(path: &Path, days: i64) -> Vec<(String, u64)> {
+    let cutoff = (chrono::Local::now().date_naive() - chrono::TimeDelta::days(days - 1))
+        .format("%Y-%m-%d")
+        .to_string();
+    let mut agg: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    for ((d, a), secs) in load_usage(path) {
+        if d >= cutoff {
+            *agg.entry(a).or_default() += secs;
+        }
+    }
+    let mut v: Vec<(String, u64)> = agg.into_iter().collect();
+    v.sort_by(|x, y| y.1.cmp(&x.1));
+    v
+}
+
 fn spawn_logger(
     log: Arc<Mutex<Vec<BatterySample>>>,
     charging: Arc<Mutex<Vec<ChargingSession>>>,
@@ -1364,6 +1451,11 @@ fn spawn_logger(
 ) {
     thread::spawn(move || {
         let mut alerted: Option<i32> = None;
+        let usage_path = path.parent().map(|d| d.join("app-usage.csv"));
+        let mut usage: UsageMap = usage_path
+            .as_ref()
+            .map(|p| load_usage(p))
+            .unwrap_or_default();
         loop {
         if logging.load(Ordering::Relaxed) {
             if let Some(s) = read_battery() {
@@ -1382,6 +1474,18 @@ fn spawn_logger(
                 check_low_battery(&s, &mut alerted);
                 if alerted.is_none() {
                     tray_modify(&tray_tooltip_text(&s), None);
+                }
+                // Foreground app sampling for the usage history (screen on only,
+                // exe name only - never window titles).
+                if SCREEN_STATE.load(Ordering::Relaxed) != 0 {
+                    if let Some(up) = &usage_path {
+                        let app = foreground_app_name();
+                        if !app.is_empty() && app != "LogonUI" {
+                            let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+                            *usage.entry((day, app)).or_default() += 300;
+                            save_usage(up, &usage);
+                        }
+                    }
                 }
                 version.fetch_add(1, Ordering::Relaxed);
             }
@@ -1662,6 +1766,7 @@ struct App {
     hog_rx: Option<Receiver<Vec<HogRow>>>,
     hogs: Option<Vec<HogRow>>,
     hog_scanning: bool,
+    usage_cache: Vec<(String, u64)>,
 }
 
 // ------------------------------------------------------------ theme + widgets
@@ -2218,6 +2323,7 @@ impl App {
             hog_rx: None,
             hogs: None,
             hog_scanning: false,
+            usage_cache: Vec::new(),
         };
         app.start_scan();
         app
@@ -3206,6 +3312,36 @@ impl App {
                 });
         });
 
+        // app usage history (foreground app sampled with each battery log)
+        ui.add_space(12.0);
+        card(ui, |ui| {
+            ui.label(card_title("App usage - last 7 days"));
+            ui.add_space(4.0);
+            if self.usage_cache.is_empty() {
+                ui.label(
+                    egui::RichText::new(
+                        "No app usage recorded yet. The foreground app is sampled with each battery log (every 5 min).",
+                    )
+                    .weak(),
+                );
+            } else {
+                let max = self.usage_cache.first().map(|x| x.1).unwrap_or(1).max(1) as f32;
+                let colors = [BLUE, PURPLE, TEAL, AMBER, ACCENT];
+                for (i, (name, secs)) in self.usage_cache.iter().take(8).enumerate() {
+                    let c = colors[i % colors.len()];
+                    usage_row(
+                        ui,
+                        ui.available_width(),
+                        c,
+                        name,
+                        *secs as f32 / max,
+                        &fmt_dur(*secs),
+                        c,
+                    );
+                }
+            }
+        });
+
         // screen time history
         ui.add_space(12.0);
         card(ui, |ui| {
@@ -3555,6 +3691,7 @@ impl eframe::App for App {
             self.daily_charging_secs = daily.1;
             self.daily_avg_w = daily.2;
             self.daily_lowest_pct = daily.3;
+            self.usage_cache = aggregate_usage(&self.log_dir.join("app-usage.csv"), 7);
             self.screen_days_cache = load_screen_days(&screen_time_path());
             self.cache_ver = ver;
             self.last_days_load = Instant::now();
@@ -4115,5 +4252,28 @@ mod tests {
         assert!(!snap.is_empty());
         assert!(snap.values().all(|(_, cpu, ws)| *cpu >= 0.0 && *ws >= 0.0));
         assert!(snap.values().any(|(n, _, _)| !n.is_empty()));
+    }
+
+    #[test]
+    fn usage_aggregation_sums_last_week_only() {
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let old = (chrono::Local::now().date_naive() - chrono::TimeDelta::days(30))
+            .format("%Y-%m-%d")
+            .to_string();
+        let path = std::env::temp_dir().join("lapcare_usage_test.csv");
+        std::fs::write(
+            &path,
+            format!(
+                "date,app,seconds\n{today},brave,600\n{old},brave,99999\n{today},Code,300\n"
+            ),
+        )
+        .unwrap();
+        let agg = aggregate_usage(&path, 7);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(agg.len(), 2);
+        assert_eq!(agg[0].0, "brave");
+        assert_eq!(agg[0].1, 600); // old row excluded
+        assert_eq!(agg[1].0, "Code");
+        assert_eq!(agg[1].1, 300);
     }
 }
