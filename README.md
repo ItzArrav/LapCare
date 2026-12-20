@@ -7,6 +7,8 @@ A tiny, battery-aware system cleaner and monitor for Windows laptops, built in R
 ## Features
 
 - **Battery logging** - records battery percentage, AC state, charge/discharge rate (mW) and remaining capacity to `battery-log.csv` every 5 minutes, all day.
+- **Tray icon** - live tooltip (battery %, watts, ~time left), low-battery balloon alerts at 20% and 10%, and a **Keep awake (no sleep)** toggle (also in Battery & Log settings) that prevents Windows sleep/hibernate on battery so SSH sessions never drop.
+- **Daily summary + Battery hogs** - Dashboard "Today" card (energy used, charging time, avg draw, lowest battery) computed from logged samples, and a one-shot 5-second CPU scan in the Memory tab listing the biggest battery-hog processes. Nothing extra runs in the background.
 - **Discharge sessions** — automatically detects each unplugged discharge run, computes average draw, projected full runtime, remaining time at the current rate, screen-on time, and plots a charge chart.
 - **Screen on time** — uses real Windows power notifications (`GUID_CONSOLE_DISPLAY_STATE`), not heuristics. Logs current session, today's total, daily history (`screen-time.csv`) and transitions (`screen-events.csv`).
 - **Disk Cleaner** — scans safe system locations (User Temp, Windows Temp, Crash Dumps, Thumbnail Cache, DirectX Shader Cache, Windows Update Cache, Recycle Bin) with checkboxes, a confirmation dialog before deleting, and a summary of freed space. Desktop, Downloads, Documents, Pictures, Videos and Music are **never touched**.

@@ -5,35 +5,39 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use windows::core::{w, GUID, PCWSTR};
+use windows::core::{w, GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT,
-    POINT, RECT, WAIT_OBJECT_0, WPARAM,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, FILETIME, HANDLE, HINSTANCE, HWND, LPARAM,
+    LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{
-    CallNtPowerInformation, RegisterPowerSettingNotification, SystemBatteryState,
-    POWERBROADCAST_SETTING, SYSTEM_BATTERY_STATE,
+    CallNtPowerInformation, RegisterPowerSettingNotification, SetThreadExecutionState,
+    SystemBatteryState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED, EXECUTION_STATE, POWERBROADCAST_SETTING,
+    SYSTEM_BATTERY_STATE,
 };
-use windows::Win32::System::ProcessStatus::{EmptyWorkingSet, EnumProcesses};
+use windows::Win32::System::ProcessStatus::{
+    EmptyWorkingSet, EnumProcesses, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+};
 use windows::Win32::System::SystemInformation::{GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, GetCurrentProcess, OpenEventW, OpenProcess, SetEvent,
-    SetPriorityClass, WaitForSingleObject, BELOW_NORMAL_PRIORITY_CLASS, EVENT_MODIFY_STATE,
-    INFINITE, PROCESS_QUERY_INFORMATION, PROCESS_SET_QUOTA,
+    CreateEventW, CreateMutexW, GetCurrentProcess, GetProcessTimes, OpenEventW, OpenProcess,
+    QueryFullProcessImageNameW, SetEvent, SetPriorityClass, WaitForSingleObject,
+    BELOW_NORMAL_PRIORITY_CLASS, EVENT_MODIFY_STATE, INFINITE, PROCESS_NAME_FORMAT,
+    PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
 };
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
-    SHEmptyRecycleBinW, SHQueryRecycleBinW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI,
-    SHERB_NOSOUND, SHQUERYRBINFO,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_WARNING, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW, SHEmptyRecycleBinW, SHQueryRecycleBinW, SHERB_NOCONFIRMATION,
+    SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHQUERYRBINFO,
 };
 use windows::Win32::UI::HiDpi::{
     GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -44,7 +48,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
     SystemParametersInfoW, TrackPopupMenu,
     TranslateMessage, DEVICE_NOTIFY_WINDOW_HANDLE, HMENU, HWND_TOP, HICON, IMAGE_ICON, LR_DEFAULTCOLOR,
-    LR_SHARED, MF_SEPARATOR, MF_STRING, MSG, PBT_POWERSETTINGCHANGE, SM_CXSMICON, SM_CYSMICON,
+    LR_SHARED, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, PBT_POWERSETTINGCHANGE, SM_CXSMICON, SM_CYSMICON,
     SPI_GETWORKAREA, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP,
@@ -175,8 +179,11 @@ fn fmt_ts_secs(ts: i64) -> String {
 static TRAY_QUIT: AtomicBool = AtomicBool::new(false);
 static RESTORE_REQUESTED: AtomicBool = AtomicBool::new(false);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+static KEEP_AWAKE: AtomicBool = AtomicBool::new(true);
+static TRAY_HWND: AtomicUsize = AtomicUsize::new(0);
 static APP_CTX: OnceLock<egui::Context> = OnceLock::new();
 const WM_TRAYICON: u32 = WM_APP + 1;
+const WM_KEEP_AWAKE_MSG: u32 = WM_APP + 2;
 const RESTORE_EVENT: PCWSTR = w!("Local\\LapCare_RestoreEvent");
 
 /// Ask the GUI (same process) to show/unhide its window through egui, so
@@ -242,6 +249,11 @@ unsafe fn tray_popup_menu(owner: HWND) {
         return;
     };
     let _ = AppendMenuW(menu, MF_STRING, 1, w!("Open LapCare"));
+    let mut ka_flags = MF_STRING;
+    if KEEP_AWAKE.load(Ordering::Relaxed) {
+        ka_flags |= MF_CHECKED;
+    }
+    let _ = AppendMenuW(menu, ka_flags, 3, w!("Keep awake (no sleep)"));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, MF_STRING, 2, w!("Quit LapCare"));
     let mut pt = POINT::default();
@@ -252,6 +264,16 @@ unsafe fn tray_popup_menu(owner: HWND) {
     let _ = PostMessageW(owner, WM_NULL, WPARAM(0), LPARAM(0));
     match cmd.0 as u32 {
         1 => request_restore(),
+        3 => {
+            // Runs on the tray thread: execution-state changes apply here.
+            let on = !KEEP_AWAKE.load(Ordering::Relaxed);
+            KEEP_AWAKE.store(on, Ordering::Relaxed);
+            apply_keep_awake();
+            apply_sleep_scheme(on);
+            if let Some(ctx) = APP_CTX.get() {
+                ctx.request_repaint();
+            }
+        }
         2 => {
             TRAY_QUIT.store(true, Ordering::SeqCst);
             if let Ok(hwnd) = FindWindowW(PCWSTR::null(), w!("LapCare")) {
@@ -290,6 +312,10 @@ unsafe extern "system" fn tray_wndproc(
         }
         return LRESULT(0);
     }
+    if msg == WM_KEEP_AWAKE_MSG {
+        apply_keep_awake();
+        return LRESULT(0);
+    }
     // Explorer restarted: add the icon again so it never goes missing.
     let created = TASKBAR_CREATED.load(Ordering::Relaxed);
     if created != 0 && msg == created {
@@ -299,7 +325,122 @@ unsafe extern "system" fn tray_wndproc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
+/// Apply the keep-awake execution state. Must run on the tray thread (it owns
+/// this thread's execution state for the lifetime of the process).
+unsafe fn apply_keep_awake() {
+    if KEEP_AWAKE.load(Ordering::Relaxed) {
+        let _ = SetThreadExecutionState(EXECUTION_STATE(
+            ES_CONTINUOUS.0 | ES_SYSTEM_REQUIRED.0,
+        ));
+    } else {
+        let _ = SetThreadExecutionState(ES_CONTINUOUS);
+    }
+}
+
+/// Keep-awake also drives the battery sleep timeouts so the toggle is real
+/// (execution state alone cannot re-enable a scheme timeout set to Never).
+fn apply_sleep_scheme(on: bool) {
+    let (standby, hibernate) = if on { (0, 0) } else { (1800, 10800) };
+    for (setting, val) in [("STANDBYIDLE", standby), ("HIBERNATEIDLE", hibernate)] {
+        let _ = std::process::Command::new("powercfg")
+            .args([
+                "-setdcvalueindex",
+                "SCHEME_CURRENT",
+                "SUB_SLEEP",
+                setting,
+                &val.to_string(),
+            ])
+            .creation_flags(NO_WINDOW)
+            .output();
+    }
+    let _ = std::process::Command::new("powercfg")
+        .args(["/setactive", "SCHEME_CURRENT"])
+        .creation_flags(NO_WINDOW)
+        .output();
+}
+
+fn set_wide(dst: &mut [u16], s: &str) {
+    for (d, c) in dst.iter_mut().zip(s.encode_utf16()) {
+        *d = c;
+    }
+}
+
+/// Update the tray tooltip, optionally showing a warning balloon.
+fn tray_modify(tip: &str, balloon: Option<(&str, &str)>) {
+    let raw = TRAY_HWND.load(Ordering::Relaxed);
+    if raw == 0 {
+        return;
+    }
+    unsafe {
+        let mut nid = NOTIFYICONDATAW::default();
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = HWND(raw as *mut core::ffi::c_void);
+        nid.uID = 1;
+        nid.uFlags = NIF_TIP;
+        set_wide(&mut nid.szTip, tip);
+        if let Some((title, info)) = balloon {
+            nid.uFlags |= NIF_INFO;
+            set_wide(&mut nid.szInfoTitle, title);
+            set_wide(&mut nid.szInfo, info);
+            nid.dwInfoFlags = NIIF_WARNING;
+        }
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
+fn tray_tooltip_text(s: &BatterySample) -> String {
+    let w = s.rate_mw as f32 / 1000.0;
+    if s.charging {
+        format!("LapCare - {:.0}% - charging {:.1}W", s.percent, w)
+    } else if s.discharging && s.rate_mw > 0 {
+        format!(
+            "LapCare - {:.0}% - {:.1}W - ~{} left",
+            s.percent,
+            w,
+            fmt_hours(s.remaining_mwh as f32 / s.rate_mw as f32)
+        )
+    } else if s.ac {
+        format!("LapCare - {:.0}% - plugged in", s.percent)
+    } else {
+        format!("LapCare - {:.0}%", s.percent)
+    }
+}
+
+/// Fire a tray balloon once when crossing below 20%, then again below 10%.
+fn check_low_battery(s: &BatterySample, alerted: &mut Option<i32>) {
+    if s.ac || s.charging || s.percent >= 22.0 {
+        *alerted = None;
+        return;
+    }
+    let thr = if s.percent < 10.0 {
+        10
+    } else if s.percent < 20.0 {
+        20
+    } else {
+        return;
+    };
+    if *alerted != Some(thr) {
+        *alerted = Some(thr);
+        let left = if s.rate_mw > 0 {
+            fmt_hours(s.remaining_mwh as f32 / s.rate_mw as f32)
+        } else {
+            "-".to_string()
+        };
+        tray_modify(
+            &tray_tooltip_text(s),
+            Some((
+                "LapCare - battery low",
+                &format!(
+                    "Battery at {:.0}%. Plug in soon - about {} left at this rate.",
+                    s.percent, left
+                ),
+            )),
+        );
+    }
+}
+
 unsafe fn tray_add_icon(hwnd: HWND) {
+    TRAY_HWND.store(hwnd.0 as usize, Ordering::Relaxed);
     let hmodule = match GetModuleHandleW(PCWSTR::null()) {
         Ok(h) => h,
         Err(_) => return,
@@ -330,6 +471,7 @@ unsafe fn tray_add_icon(hwnd: HWND) {
         *dst = src;
     }
     let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+    apply_keep_awake();
 }
 
 fn spawn_tray_icon() {
@@ -713,6 +855,96 @@ fn trim_working_sets() -> (usize, usize) {
         }
     }
     (ok, tried)
+}
+
+/// One battery-hog row: (process name, % of one core, total working set MB).
+type HogRow = (String, f32, f64);
+
+fn filetime_secs(ft: FILETIME) -> f64 {
+    (((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64) as f64 / 10_000_000.0
+}
+
+/// Snapshot every process: pid -> (image name, total CPU seconds, working set MB).
+fn sample_processes() -> std::collections::HashMap<u32, (String, f64, f64)> {
+    let mut out = std::collections::HashMap::new();
+    unsafe {
+        let mut pids = vec![0u32; 8192];
+        let mut needed = 0u32;
+        if EnumProcesses(pids.as_mut_ptr(), (pids.len() * 4) as u32, &mut needed).is_err() {
+            return out;
+        }
+        let count = (needed as usize / 4).min(pids.len());
+        for &pid in &pids[..count] {
+            if pid == 0 {
+                continue;
+            }
+            let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                continue;
+            };
+            if h.is_invalid() {
+                continue;
+            }
+            let (mut ct, mut et, mut kt, mut ut) = (
+                FILETIME::default(),
+                FILETIME::default(),
+                FILETIME::default(),
+                FILETIME::default(),
+            );
+            let cpu = if GetProcessTimes(h, &mut ct, &mut et, &mut kt, &mut ut).is_ok() {
+                filetime_secs(kt) + filetime_secs(ut)
+            } else {
+                0.0
+            };
+            let mut buf = [0u16; 260];
+            let mut sz: u32 = 260;
+            let name =
+                if QueryFullProcessImageNameW(h, PROCESS_NAME_FORMAT(0), PWSTR(buf.as_mut_ptr()), &mut sz).is_ok() {
+                    let s = String::from_utf16_lossy(&buf[..(sz as usize).min(260)]);
+                    s.rsplit('\\')
+                        .next()
+                        .unwrap_or(&s)
+                        .trim_end_matches(".exe")
+                        .to_string()
+                } else {
+                    format!("pid {}", pid)
+                };
+            let mut counters: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+            counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+            let ws_mb = if GetProcessMemoryInfo(h, &mut counters, counters.cb).is_ok() {
+                counters.WorkingSetSize as f64 / 1_048_576.0
+            } else {
+                0.0
+            };
+            let _ = CloseHandle(h);
+            out.insert(pid, (name, cpu, ws_mb));
+        }
+    }
+    out
+}
+
+/// One-shot scan on a worker thread: two snapshots 5 s apart, grouped by name.
+fn spawn_hog_scan(tx: std::sync::mpsc::Sender<Vec<HogRow>>) {
+    thread::spawn(move || {
+        let first = sample_processes();
+        let t0 = Instant::now();
+        thread::sleep(Duration::from_secs(5));
+        let second = sample_processes();
+        let elapsed = t0.elapsed().as_secs_f32().max(0.1);
+        let mut map: std::collections::HashMap<String, (f32, f64)> =
+            std::collections::HashMap::new();
+        for (pid, (name, cpu1, _)) in &first {
+            if let Some((_, cpu2, ws2)) = second.get(pid) {
+                let delta = (cpu2 - cpu1).max(0.0) as f32;
+                let e = map.entry(name.clone()).or_default();
+                e.0 += delta / elapsed * 100.0;
+                e.1 += ws2;
+            }
+        }
+        let mut rows: Vec<HogRow> = map.into_iter().map(|(n, (p, w))| (n, p, w)).collect();
+        rows.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        rows.truncate(10);
+        let _ = tx.send(rows);
+    });
 }
 
 fn recycle_info() -> (u64, u64) {
@@ -1130,7 +1362,9 @@ fn spawn_logger(
     version: Arc<AtomicU64>,
     path: PathBuf,
 ) {
-    thread::spawn(move || loop {
+    thread::spawn(move || {
+        let mut alerted: Option<i32> = None;
+        loop {
         if logging.load(Ordering::Relaxed) {
             if let Some(s) = read_battery() {
                 append_csv(&path, &s);
@@ -1144,10 +1378,16 @@ fn spawn_logger(
                 if let Ok(mut cs) = charging.lock() {
                     push_charging_sample(&mut cs, s);
                 }
+                // Live tray tooltip + one-shot low-battery balloon.
+                check_low_battery(&s, &mut alerted);
+                if alerted.is_none() {
+                    tray_modify(&tray_tooltip_text(&s), None);
+                }
                 version.fetch_add(1, Ordering::Relaxed);
             }
         }
         thread::sleep(Duration::from_secs(300)); // 5 minutes between samples
+        }
     });
 }
 
@@ -1197,6 +1437,62 @@ impl DischargeSession {
 /// Largest gap between consecutive samples that still counts as one awake
 /// period. Bigger gaps mean the system was suspended/asleep in between.
 const MAX_SAMPLE_GAP_SECS: i64 = 900;
+
+/// Today's totals from already-logged samples: (Wh used, charging seconds,
+/// avg discharging W, lowest % seen today).
+fn compute_daily(
+    samples: &[BatterySample],
+    charging: &[ChargingSession],
+    now_ts: i64,
+) -> (f32, u64, f32, f32) {
+    use chrono::TimeZone;
+    let day_start = chrono::Local::now()
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .and_then(|dt| chrono::Local.from_local_datetime(&dt).single())
+        .map(|d| d.timestamp())
+        .unwrap_or(now_ts);
+    let mut wh = 0f32;
+    let mut lowest = f32::MAX;
+    for r in samples.iter().filter(|s| s.ts >= day_start) {
+        lowest = lowest.min(r.percent);
+    }
+    for w in samples.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        if b.ts < day_start {
+            continue;
+        }
+        let dt = (b.ts - a.ts).max(0);
+        if dt > MAX_SAMPLE_GAP_SECS {
+            continue;
+        }
+        if a.discharging && !a.ac {
+            let wavg = (a.rate_mw as f32 + b.rate_mw as f32) / 2.0 / 1000.0;
+            wh += wavg * dt as f32 / 3600.0;
+        }
+    }
+    let rates: Vec<f32> = samples
+        .iter()
+        .filter(|s| s.ts >= day_start && s.discharging && s.rate_mw > 0)
+        .map(|s| s.rate_mw as f32 / 1000.0)
+        .collect();
+    let avg_w = if rates.is_empty() {
+        0.0
+    } else {
+        rates.iter().sum::<f32>() / rates.len() as f32
+    };
+    let mut chg: u64 = 0;
+    for c in charging {
+        let end = if c.active { now_ts } else { c.end_ts };
+        let lo = c.start_ts.max(day_start);
+        let hi = end.min(now_ts);
+        if hi > lo {
+            chg += (hi - lo) as u64;
+        }
+    }
+    let lowest = if lowest == f32::MAX { 0.0 } else { lowest };
+    (wh, chg, avg_w, lowest)
+}
 
 fn compute_sessions(samples: &[BatterySample], events: &[(i64, u8)]) -> Vec<DischargeSession> {
     let mut runs: Vec<Vec<&BatterySample>> = Vec::new();
@@ -1359,6 +1655,13 @@ struct App {
     start_minimized: bool,
     hidden_to_tray: bool,
     pending_trim: Option<Instant>,
+    daily_wh_used: f32,
+    daily_charging_secs: u64,
+    daily_avg_w: f32,
+    daily_lowest_pct: f32,
+    hog_rx: Option<Receiver<Vec<HogRow>>>,
+    hogs: Option<Vec<HogRow>>,
+    hog_scanning: bool,
 }
 
 // ------------------------------------------------------------ theme + widgets
@@ -1908,6 +2211,13 @@ impl App {
             start_minimized: std::env::args().any(|a| a == "--minimized"),
             hidden_to_tray: false,
             pending_trim: None,
+            daily_wh_used: 0.0,
+            daily_charging_secs: 0,
+            daily_avg_w: 0.0,
+            daily_lowest_pct: 0.0,
+            hog_rx: None,
+            hogs: None,
+            hog_scanning: false,
         };
         app.start_scan();
         app
@@ -1915,6 +2225,17 @@ impl App {
 
     fn toast(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), Instant::now()));
+    }
+
+    fn start_hogs(&mut self) {
+        if self.hog_scanning {
+            return;
+        }
+        self.hog_scanning = true;
+        self.hogs = None;
+        let (tx, rx) = channel();
+        spawn_hog_scan(tx);
+        self.hog_rx = Some(rx);
     }
 
     fn start_scan(&mut self) {
@@ -2200,6 +2521,63 @@ impl App {
                     }
             });
         });
+
+        ui.add_space(gap);
+
+        // Daily summary, computed from already-logged samples (no extra logging).
+        {
+            let (wh, chg, avgw, low) = (
+                self.daily_wh_used,
+                self.daily_charging_secs,
+                self.daily_avg_w,
+                self.daily_lowest_pct,
+            );
+            card(ui, |ui| {
+                ui.label(card_title("Today"));
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    let stats: [(&str, String, egui::Color32); 4] = [
+                        ("ENERGY USED", format!("{:.1} Wh", wh), BLUE),
+                        (
+                            "CHARGING TIME",
+                            if chg > 0 { fmt_dur(chg) } else { "-".to_string() },
+                            ACCENT,
+                        ),
+                        (
+                            "AVG DRAW",
+                            if avgw > 0.0 {
+                                format!("{:.2} W", avgw)
+                            } else {
+                                "-".to_string()
+                            },
+                            TEAL,
+                        ),
+                        (
+                            "LOWEST BATTERY",
+                            if low > 0.0 {
+                                format!("{:.0}%", low)
+                            } else {
+                                "-".to_string()
+                            },
+                            AMBER,
+                        ),
+                    ];
+                    for (label, value, color) in stats {
+                        ui.vertical(|ui| {
+                            ui.label(tiny_label(label));
+                            ui.add_space(2.0);
+                            ui.label(
+                                egui::RichText::new(value)
+                                    .family(bold_family())
+                                    .size(20.0)
+                                    .color(color),
+                            );
+                        });
+                        ui.add_space(28.0);
+                    }
+                });
+            });
+        }
 
         ui.add_space(gap);
 
@@ -2579,6 +2957,46 @@ impl App {
                 ui.label(egui::RichText::new(m).color(ACCENT));
             }
         });
+        ui.add_space(12.0);
+        card(ui, |ui| {
+            ui.label(card_title("Battery hogs"));
+            ui.add_space(4.0);
+            ui.label(muted_rt(
+                "One-shot 5-second CPU sample, grouped by app. Nothing runs in the background between scans.",
+            ));
+            ui.add_space(10.0);
+            ui.add_enabled_ui(!self.hog_scanning, |ui| {
+                if accent_button(ui, "Find battery hogs (5s scan)").clicked() {
+                    self.start_hogs();
+                }
+            });
+            if self.hog_scanning {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Scanning for 5 seconds...");
+                });
+            }
+            if let Some(rows) = &self.hogs {
+                ui.add_space(8.0);
+                for (name, pct, ws) in rows {
+                    mini_stat(
+                        ui,
+                        name,
+                        &format!("{:.0}% of one core - {:.0} MB", pct, ws),
+                        if *pct > 50.0 { AMBER } else { TEXT },
+                    );
+                }
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Percent is CPU use during the sample (% of one core, can exceed 100%).",
+                    )
+                    .small()
+                    .color(MUTED),
+                );
+            }
+        });
     }
 
     // ------------------------------------------------------------ battery
@@ -2835,6 +3253,25 @@ impl App {
                 .small()
                 .color(MUTED),
             );
+            let mut ka = KEEP_AWAKE.load(Ordering::Relaxed);
+            if ui
+                .checkbox(&mut ka, "Keep Windows awake (no sleep) while LapCare runs")
+                .changed()
+            {
+                KEEP_AWAKE.store(ka, Ordering::Relaxed);
+                apply_sleep_scheme(ka);
+                let raw = TRAY_HWND.load(Ordering::Relaxed);
+                if raw != 0 {
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(raw as *mut core::ffi::c_void),
+                            WM_KEEP_AWAKE_MSG,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            }
             ui.label(egui::RichText::new(self.log_path.display().to_string()).small().weak());
         });
 
@@ -3100,11 +3537,24 @@ impl eframe::App for App {
         let ver = self.log_version.load(Ordering::Relaxed);
         if ver != self.cache_ver || self.last_days_load.elapsed().as_secs() >= 30 {
             let events = self.screen_events.snapshot();
-            let sessions = match self.log.lock() {
-                Ok(g) => compute_sessions(&g, &events),
-                Err(_) => Vec::new(),
+            let (sessions, daily) = match self.log.lock() {
+                Ok(g) => {
+                    let s = compute_sessions(&g, &events);
+                    let ch = self
+                        .charging
+                        .lock()
+                        .map(|c| c.clone())
+                        .unwrap_or_default();
+                    let d = compute_daily(&g, &ch, chrono::Local::now().timestamp());
+                    (s, d)
+                }
+                Err(_) => (Vec::new(), (0.0, 0, 0.0, 0.0)),
             };
             self.sessions_cache = sessions;
+            self.daily_wh_used = daily.0;
+            self.daily_charging_secs = daily.1;
+            self.daily_avg_w = daily.2;
+            self.daily_lowest_pct = daily.3;
             self.screen_days_cache = load_screen_days(&screen_time_path());
             self.cache_ver = ver;
             self.last_days_load = Instant::now();
@@ -3124,6 +3574,18 @@ impl eframe::App for App {
                 let _ = EmptyWorkingSet(GetCurrentProcess());
             }
             self.last_ws_trim = Instant::now();
+        }
+
+        let mut got_hogs: Option<Vec<HogRow>> = None;
+        if let Some(rx) = &self.hog_rx {
+            if let Ok(rows) = rx.try_recv() {
+                got_hogs = Some(rows);
+            }
+        }
+        if let Some(rows) = got_hogs {
+            self.hogs = Some(rows);
+            self.hog_rx = None;
+            self.hog_scanning = false;
         }
 
         let mut got_scan: Option<Vec<Category>> = None;
@@ -3633,8 +4095,7 @@ mod tests {
     }
 
     #[test]
-    fn discharge_screen_on_counts_only_on_samples() {
-        // Screen off for the first interval, on for the second.
+    fn discharge_screen_on_counts_only_on_samples() {        // Screen off for the first interval, on for the second.
         let v = vec![
             discharging(0, 90.0),
             discharging(300, 89.0),
@@ -3644,5 +4105,15 @@ mod tests {
         assert_eq!(ss.len(), 1);
         assert_eq!(ss[0].duration(), 600);
         assert_eq!(ss[0].screen_on, 300);
+    }
+
+    #[test]
+    fn process_sampling_sees_running_processes() {
+        // Hog finder relies on this enumeration; it must find processes (at
+        // minimum the test host and explorer) with sane CPU/working-set data.
+        let snap = sample_processes();
+        assert!(!snap.is_empty());
+        assert!(snap.values().all(|(_, cpu, ws)| *cpu >= 0.0 && *ws >= 0.0));
+        assert!(snap.values().any(|(n, _, _)| !n.is_empty()));
     }
 }
