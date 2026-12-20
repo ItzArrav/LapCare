@@ -493,30 +493,14 @@ impl ScreenEvents {
     }
 }
 
-fn screen_on_between(events: &[(i64, u8)], a: i64, b: i64) -> u64 {
-    if b <= a {
-        return 0;
+/// Screen state at `ts` from the sorted transition list (default: on).
+fn screen_state_at(events: &[(i64, u8)], ts: i64) -> u8 {
+    let idx = events.partition_point(|&(t, _)| t <= ts);
+    if idx == 0 {
+        1
+    } else {
+        events[idx - 1].1
     }
-    let mut total = 0i64;
-    let mut on_since: Option<i64> = None;
-    for &(ts, st) in events {
-        if ts <= a {
-            on_since = if st != 0 { Some(a) } else { None };
-            continue;
-        }
-        if ts > b {
-            break;
-        }
-        if st != 0 {
-            on_since.get_or_insert(ts);
-        } else if let Some(s) = on_since.take() {
-            total += ts - s;
-        }
-    }
-    if let Some(s) = on_since {
-        total += b - s;
-    }
-    total.max(0) as u64
 }
 
 #[derive(Default)]
@@ -1180,12 +1164,19 @@ struct DischargeSession {
     max_mwh: u32,
     samples: usize,
     screen_on: u64,
+    /// Awake seconds covered by samples (gaps between consecutive samples,
+    /// ignoring suspend/sleep gaps). Falls back to wall duration if zero.
+    awake_secs: u64,
     last_remaining_mwh: u32,
 }
 
 impl DischargeSession {
     fn duration(&self) -> u64 {
-        (self.end_ts - self.start_ts).max(0) as u64
+        if self.awake_secs > 0 {
+            self.awake_secs
+        } else {
+            (self.end_ts - self.start_ts).max(0) as u64
+        }
     }
     fn full_runtime_h(&self) -> f32 {
         if self.avg_w > 0.0 {
@@ -1203,11 +1194,22 @@ impl DischargeSession {
     }
 }
 
+/// Largest gap between consecutive samples that still counts as one awake
+/// period. Bigger gaps mean the system was suspended/asleep in between.
+const MAX_SAMPLE_GAP_SECS: i64 = 900;
+
 fn compute_sessions(samples: &[BatterySample], events: &[(i64, u8)]) -> Vec<DischargeSession> {
     let mut runs: Vec<Vec<&BatterySample>> = Vec::new();
     let mut cur: Vec<&BatterySample> = Vec::new();
     for s in samples {
         if s.discharging && !s.ac {
+            // Suspend/sleep gap: end this run and start a fresh one, instead
+            // of merging yesterday's discharge with today's.
+            if let Some(last) = cur.last() {
+                if s.ts - last.ts > MAX_SAMPLE_GAP_SECS {
+                    runs.push(std::mem::take(&mut cur));
+                }
+            }
             cur.push(s);
         } else if !cur.is_empty() {
             runs.push(std::mem::take(&mut cur));
@@ -1230,6 +1232,20 @@ fn compute_sessions(samples: &[BatterySample], events: &[(i64, u8)]) -> Vec<Disc
             } else {
                 rates.iter().sum::<f32>() / rates.len() as f32
             };
+            // Awake time and screen-on time come from the samples themselves,
+            // capped per gap: wall-clock spans across suspend would otherwise
+            // inflate both (screen events can stay stale across standby).
+            let mut awake_secs: u64 = 0;
+            let mut screen_on: u64 = 0;
+            for w in run.windows(2) {
+                let dt = (w[1].ts - w[0].ts).max(0);
+                if dt <= MAX_SAMPLE_GAP_SECS {
+                    awake_secs += dt as u64;
+                    if screen_state_at(events, w[0].ts) != 0 {
+                        screen_on += dt as u64;
+                    }
+                }
+            }
             DischargeSession {
                 start_ts: start.ts,
                 end_ts: end.ts,
@@ -1239,7 +1255,8 @@ fn compute_sessions(samples: &[BatterySample], events: &[(i64, u8)]) -> Vec<Disc
                 avg_w: avg / 1000.0,
                 max_mwh: run.iter().map(|s| s.max_mwh).max().unwrap_or(0),
                 samples: run.len(),
-                screen_on: screen_on_between(events, start.ts, end.ts),
+                screen_on,
+                awake_secs,
                 last_remaining_mwh: end.remaining_mwh,
             }
         })
@@ -1264,6 +1281,12 @@ impl ChargingSession {
 /// Feed one battery sample into the charging history: opens a session when
 /// charging starts, extends it while charging, closes it when charging stops.
 fn push_charging_sample(out: &mut Vec<ChargingSession>, s: BatterySample) {
+    // Suspend gap while charging: close the old session instead of spanning it.
+    if let Some(last) = out.last_mut() {
+        if last.active && s.ts - last.end_ts > MAX_SAMPLE_GAP_SECS {
+            last.active = false;
+        }
+    }
     if s.charging {
         match out.last_mut() {
             Some(last) if last.active => {
@@ -3576,5 +3599,50 @@ mod tests {
         assert!(should_reset_session(0, 2, s1)); // dimmed counts as on
         assert!(should_reset_session(1, 1, Duration::from_secs(3600))); // was suspended
         assert!(should_reset_session(2, 1, Duration::from_secs(60))); // was suspended
+    }
+
+    fn discharging(ts: i64, percent: f32) -> BatterySample {
+        BatterySample {
+            ts,
+            percent,
+            discharging: true,
+            rate_mw: 6000,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn discharge_sessions_split_on_suspend_gap() {
+        // Two awake bursts separated by a long suspend gap must stay separate;
+        // durations/screen-on must not count the gap (sleep) time.
+        let v = vec![
+            discharging(0, 90.0),
+            discharging(300, 89.0),
+            discharging(600, 88.0),
+            discharging(5000, 80.0),
+            discharging(5300, 79.0),
+            discharging(5600, 78.0),
+        ];
+        let ss = compute_sessions(&v, &[(0, 1)]);
+        assert_eq!(ss.len(), 2);
+        assert_eq!(ss[0].duration(), 600);
+        assert_eq!(ss[0].screen_on, 600);
+        assert!(!ss[0].active);
+        assert_eq!(ss[1].duration(), 600);
+        assert!(ss[1].active);
+    }
+
+    #[test]
+    fn discharge_screen_on_counts_only_on_samples() {
+        // Screen off for the first interval, on for the second.
+        let v = vec![
+            discharging(0, 90.0),
+            discharging(300, 89.0),
+            discharging(600, 88.0),
+        ];
+        let ss = compute_sessions(&v, &[(0, 0), (300, 1)]);
+        assert_eq!(ss.len(), 1);
+        assert_eq!(ss[0].duration(), 600);
+        assert_eq!(ss[0].screen_on, 300);
     }
 }
