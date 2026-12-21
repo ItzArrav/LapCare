@@ -2,6 +2,12 @@
 
 A tiny, battery-aware system cleaner and monitor for Windows laptops, built in Rust with `eframe`/`egui` and native Windows APIs.
 
+## Download
+
+**[Download LapCare for Windows](https://github.com/ItzArrav/LapCare/releases/latest/download/lapcare.exe)** — single `.exe`, no install. Just run it.
+
+Requires Windows 10/11 (64-bit). The exe is unsigned, so Windows SmartScreen may warn on first launch — click **More info → Run anyway**.
+
 ![LapCare dashboard](assets/screenshot.png)
 
 ## Features
